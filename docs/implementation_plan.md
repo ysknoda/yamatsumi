@@ -135,8 +135,8 @@ the phonon flags are specified here only: they are easy to change later.
 
 ## Implementation status (2026-11-30)
 
-All items of stages 1-3 are implemented, on branch
-`feat/beta-implementation`, with tests. Deviations from the text above,
+All items of stages 1-3 are implemented, with tests, merged into `main`
+and released as 1.0.0b1 (tag `v1.0.0b1`). Deviations from the text above,
 each also recorded in the ADR named:
 
 | Item | Status | Note |
