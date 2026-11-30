@@ -269,3 +269,104 @@ def parse_eigenvectors_from_outcar(
             i += 1
 
     return modes
+
+
+# ---------------------------------------------------------------------------
+# Smearing entropy and the sigma -> 0 energy (ADR 0018)
+# ---------------------------------------------------------------------------
+
+def parse_entropy_and_sigma0(outcar_path: Path) -> Tuple[Optional[float], Optional[float]]:
+    """
+    (T*S in eV, energy(sigma->0) in eV) of the last ionic step, from the
+    lines '  entropy T*S    EENTRO =  -0.00035262' and
+    '  energy  without entropy=  -34.9955  energy(sigma->0) =  -34.9957'.
+    Either is None when absent or unparseable.
+    """
+    entropy = sigma0 = None
+    try:
+        with open(outcar_path, errors="replace") as fh:
+            for line in fh:
+                if "EENTRO" in line and "=" in line:
+                    try:
+                        entropy = float(line.split("=")[-1].split()[0])
+                    except (ValueError, IndexError):
+                        pass
+                elif "energy(sigma->0)" in line:
+                    try:
+                        sigma0 = float(line.split("energy(sigma->0)")[1].split("=")[1].split()[0])
+                    except (ValueError, IndexError):
+                        pass
+    except OSError:
+        logger.warning(f"Cannot open: {outcar_path}")
+    return entropy, sigma0
+
+
+# ---------------------------------------------------------------------------
+# Finite-difference Hessian block and ionic masses (ADR 0014)
+# ---------------------------------------------------------------------------
+
+_HESSIAN_HEADER = "SECOND DERIVATIVES (NOT SYMMETRIZED)"
+
+
+def parse_second_derivatives(outcar_path: Path) -> Optional[Tuple[List[Tuple[int, int]], np.ndarray]]:
+    """
+    The last 'SECOND DERIVATIVES (NOT SYMMETRIZED)' block of an IBRION = 5/6
+    OUTCAR, as (labels, matrix). Each label is (atom number as printed,
+    component 0/1/2 for X/Y/Z); the matrix is square, in eV/Ang^2, and holds
+    the force derivatives dF_i/dx_j = -H_ij as VASP prints them (checked on
+    real VASP 6.6.1 output: diagonalising -sym(M)/m reproduces VASP's
+    frequency list). Returns None if the block is absent or malformed.
+    """
+    try:
+        with open(outcar_path, errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        logger.warning(f"Cannot open OUTCAR for Hessian parsing: {outcar_path}")
+        return None
+    starts = [i for i, ln in enumerate(lines) if _HESSIAN_HEADER in ln]
+    if not starts:
+        return None
+    i0 = starts[-1]
+    header = lines[i0 + 2].split() if i0 + 2 < len(lines) else []
+
+    def label(tok: str) -> Optional[Tuple[int, int]]:
+        if len(tok) < 2 or tok[-1] not in "XYZ" or not tok[:-1].isdigit():
+            return None
+        return int(tok[:-1]), "XYZ".index(tok[-1])
+
+    labels = [label(t) for t in header]
+    if not labels or any(lb is None for lb in labels):
+        return None
+    rows = []
+    for ln in lines[i0 + 3: i0 + 3 + len(labels)]:
+        parts = ln.split()
+        if len(parts) != len(labels) + 1 or label(parts[0]) != labels[len(rows)]:
+            return None
+        try:
+            rows.append([float(x) for x in parts[1:]])
+        except ValueError:
+            return None
+    if len(rows) != len(labels):
+        return None
+    return labels, np.array(rows, dtype=float)
+
+
+def parse_ionic_masses(outcar_path: Path) -> Optional[List[float]]:
+    """
+    Per-species ionic masses (amu) actually used by the run: the
+    parameter-summary line 'POMASS =  1.00 63.55', which reflects an INCAR
+    override, rather than the per-POTCAR 'POMASS = 1.000; ZVAL' lines.
+    """
+    found = None
+    try:
+        with open(outcar_path, errors="replace") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if stripped.startswith("POMASS") and "=" in stripped and ";" not in stripped:
+                    try:
+                        found = [float(x) for x in stripped.split("=", 1)[1].split()]
+                    except ValueError:
+                        continue
+    except OSError:
+        return None
+    return found or None

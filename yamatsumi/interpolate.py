@@ -288,3 +288,47 @@ def idpp_interpolate_images(
         f"({len(images)} total including endpoints)."
     )
     return images
+
+
+# ---------------------------------------------------------------------------
+# Seeded perturbation of the intermediate images (ADR 0019)
+# ---------------------------------------------------------------------------
+
+def perturb_images(images: List[Poscar], amplitude: float, seed: int) -> List[Poscar]:
+    """
+    Displace the free degrees of freedom of every intermediate image by a
+    random vector whose largest per-atom norm is *amplitude* (Ang),
+    reproducibly for a given *seed*. Endpoints are returned unchanged.
+
+    Each atom's direction is random and its length uniform in (0, 1] before
+    the common rescaling, as in the two real-VASP validations. When every
+    atom is free, the mean displacement is removed so that the image is not
+    translated as a whole; when some atoms are fixed, moving the free ones
+    together is a real displacement relative to the fixed ones and is kept.
+    """
+    if amplitude <= 0.0:
+        return images
+    rng = np.random.default_rng(seed)
+    out = [images[0]]
+    for img in images[1:-1]:
+        n = img.n_atoms
+        mask = build_mask(img.selective_dynamics, (n, 3))
+        d = rng.normal(size=(n, 3))
+        norms = np.linalg.norm(d, axis=1)
+        d *= (rng.uniform(0.0, 1.0, size=n) / np.where(norms > 0, norms, 1.0))[:, None]
+        d = apply_mask(d, mask)
+        if mask.all():
+            d -= d.mean(axis=0)
+        largest = float(np.linalg.norm(d, axis=1).max())
+        if largest > 0.0:
+            d *= amplitude / largest
+        cart = direct_to_cartesian(img.positions, img.lattice) + d
+        new = img.with_positions(cartesian_to_direct(cart, img.lattice))
+        new.comment = img.comment + f"  (perturbed {amplitude:g} Ang, seed {seed})"
+        out.append(new)
+    out.append(images[-1])
+    logger.info(
+        f"Perturbed the free atoms of {len(images) - 2} intermediate images by at most "
+        f"{amplitude:g} Ang (seed {seed}; docs/adr/0019)."
+    )
+    return out

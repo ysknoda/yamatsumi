@@ -35,6 +35,18 @@ DEFAULT_RATE_ESTIMATE    = "none"
 
 # Phonon modes with |nu| at or below this value (meV) are treated as the
 # zero-frequency translational modes of a periodic cell, not as imaginary
-# modes. PROVISIONAL: to be calibrated against the Si7 real-VASP validation
-# run -- see docs/adr/0006-imaginary-mode-counting-uses-a-zero-mode-threshold.md.
+# modes. Calibrated on two real-VASP Si7 points, margins of at least 5
+# above and 10 below (docs/adr/0006, decision of 2026-09-30).
 DEFAULT_ZERO_MODE_TOL_MEV = 1.0          # meV (about 8 cm^-1)
+
+# Finite-difference phonon settings (IBRION = 5), the values both real-VASP
+# validations passed with. 0.015 Ang is also VASP's own POTIM default for
+# IBRION = 5 and 6 (VASP Wiki, "POTIM"); NFREE = 2 is central differences,
+# VASP's default for IBRION = 5 and 6 (VASP Wiki, "NFREE").
+DEFAULT_PHONON_POTIM = 0.015             # Ang
+DEFAULT_PHONON_NFREE = 2
+DEFAULT_PHONON_EDIFF = 1e-8              # eV
+
+DEFAULT_INTERMEDIATE_MIN_TOL_MEV = 10.0  # meV; warning only (docs/implementation_plan.md, 2.6)
+ENTROPY_WARN_EV_PER_ATOM = 1e-3          # |T*S| per atom; criteria A8/B8 (docs/adr/0018)
+DEFAULT_SNAPSHOT_INTERVAL = 1            # path snapshot every N iterations; 0 = none

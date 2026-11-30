@@ -164,6 +164,29 @@ Zero modes at this TS: largest translational 0.097 meV, smallest real mode
 5.51 meV, imaginary mode 21.22 meV. The 1.0 meV default still separates
 them, with margins of about 10 and 5.5.
 
+### Beta gate rerun (1.0.0b1 code, 2026-11-30)
+
+Fresh stage-(a) run with the 1.0.0b1 code (`run/beta_gate`), criteria
+unchanged. Part 1 stopped after 10 iterations with exit code 2; part 2
+(`--resume`) converged at iteration 126 (max force 0.0181 eV/Ang) and the
+TS check exited 0. Wall time 2 h 25 min. The evaluation step first failed
+on a variable-name clash in `run_validation.py` (a POSCAR shadowed the TS
+verification dict); after the fix, `--evaluate-only` gave:
+
+| Criterion | Result | Value |
+|---|---|---|
+| A1 converged | PASS | 126 iterations, 0.0181 eV/Ang |
+| A2 all SCF converged | PASS | 8 OUTCARs |
+| A3 endpoints degenerate | PASS | 0.00001 meV |
+| A4 below symmetric saddle | PASS | barrier 1.1727 eV (CI TOTEN) |
+| A5 one imaginary, three zero | PASS | verdict `verified` |
+| A6 alignment >= 0.9 | PASS | 0.9482 (Cartesian Hessian, ADR 0014) |
+| A7 resume | PASS | exit 2 then 0, continuous numbering |
+| A8 \|T*S\| < 1 meV/atom | PASS | 0.13 meV/atom |
+
+TS 0.328 Ang off the hop axis, 0.098 Ang from the bisecting plane, the
+same off-axis saddle as attempt 4.
+
 ## Stage (b): H2 dissociation on Cu(111) against SBH17
 
 Design, reference data and every change made along the way:

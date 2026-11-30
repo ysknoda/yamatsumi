@@ -277,18 +277,12 @@ def read_poscar(filepath: str) -> Poscar:
     )
 
 
-def write_poscar(filepath: str, poscar: Poscar) -> None:
+def format_poscar(poscar: Poscar) -> str:
     """
-    Write a Poscar to disk in VASP5 / Direct format.
-
-    Always writes "Direct" as the coordinate type and scale = 1.0 (both are
-    canonical after read_poscar()). Re-emits "Selective dynamics" and
-    per-atom T/F flags when `poscar.selective_dynamics` is set. Parent
-    directories are created automatically.
+    The exact text write_poscar writes for *poscar* (VASP5, Direct, scale
+    1.0, Selective Dynamics flags when set). The optimizer checkpoint
+    fingerprints image files through it (docs/adr/0012).
     """
-    path = Path(filepath)
-    path.parent.mkdir(parents=True, exist_ok=True)
-
     lines = [
         poscar.comment,
         f"  {poscar.scale:.6f}",
@@ -310,7 +304,20 @@ def write_poscar(filepath: str, poscar: Poscar) -> None:
             flags = poscar.selective_dynamics[i]
             line += "  " + "  ".join("T" if f else "F" for f in flags)
         lines.append(line)
+    return "\n".join(lines) + "\n"
 
+
+def write_poscar(filepath: str, poscar: Poscar) -> None:
+    """
+    Write a Poscar to disk in VASP5 / Direct format.
+
+    Always writes "Direct" as the coordinate type and scale = 1.0 (both are
+    canonical after read_poscar()). Re-emits "Selective dynamics" and
+    per-atom T/F flags when `poscar.selective_dynamics` is set. Parent
+    directories are created automatically.
+    """
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
+        fh.write(format_poscar(poscar))
     logger.debug(f"POSCAR written: {path}")

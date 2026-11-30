@@ -55,6 +55,17 @@ def barrier(comm) -> None:
         comm.Barrier()
 
 
+def bcast(comm, value):
+    """
+    Rank 0's *value* on every rank. A no-op unless actually running with more
+    than one rank. Used where only rank 0 decides (a STOP file, the wall-time
+    limit, the exit code) but every rank must act on the decision.
+    """
+    if is_parallel(comm):
+        return comm.bcast(value, root=0)
+    return value
+
+
 def distribute_indices(n_items: int, rank: int, size: int) -> List[int]:
     """
     Split range(n_items) into `size` contiguous, non-overlapping blocks and

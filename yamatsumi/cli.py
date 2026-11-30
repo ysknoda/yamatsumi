@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from typing import Optional, Sequence, Set
 
 from . import __version__, parallel
 from .constants import (
@@ -25,12 +26,17 @@ from .constants import (
     DEFAULT_MAX_ITER,
     DEFAULT_NUM_IMAGES,
     DEFAULT_OPTIMIZER,
+    DEFAULT_INTERMEDIATE_MIN_TOL_MEV,
     DEFAULT_PATH_INTERPOLATION,
+    DEFAULT_PHONON_EDIFF,
+    DEFAULT_PHONON_NFREE,
+    DEFAULT_PHONON_POTIM,
     DEFAULT_PLOT_FMT,
     DEFAULT_PLOT_OUT,
     DEFAULT_QUICKMIN_DT,
     DEFAULT_RATE_ESTIMATE,
     DEFAULT_SD_ALPHA,
+    DEFAULT_SNAPSHOT_INTERVAL,
     DEFAULT_SPRING_CONST,
     DEFAULT_STEP_SIZE,
     DEFAULT_TEMPERATURE_K,
@@ -38,10 +44,12 @@ from .constants import (
     DEFAULT_WORK_DIR,
     DEFAULT_ZERO_MODE_TOL_MEV,
 )
-from .errors import NEBError
+from .errors import EXIT_ERROR, EXIT_OK, NEBError
+from .validation import validate_args  # noqa: F401  (re-exported)
 from .phases.init_phase import phase_init
 from .phases.neb_phase import phase_neb
 from .phases.plot_phase import phase_plot
+from .phases.verify_phase import phase_verify
 
 logging.basicConfig(
     level=logging.INFO,
@@ -69,6 +77,13 @@ Examples
   # Log full energy profile every 5 iterations to reduce output:
   python -m yamatsumi --phase neb --log-interval 5
 
+  # Stop cleanly after the current iteration (exit code 2; resume later):
+  touch NEB_run/STOP
+
+  # Phonon check of the current climbing image, converged or not; a
+  # finished phonon run of the same geometry is re-analysed, not re-run:
+  python -m yamatsumi --phase verify --zero-mode-tol 0.5
+
   # Re-plot the energy profile in SVG format:
   python -m yamatsumi --phase plot --plot-fmt svg --plot-out mep.svg
 
@@ -92,7 +107,8 @@ Notes
   * CopyDir must contain INCAR, KPOINTS, and POTCAR (any POSCAR is ignored).
   * Endpoint images (00 and the last) are fixed after Phase 1.
   * Phonon verification (IBRION=5) runs automatically after convergence.
-  * convergence_history.csv is written each iteration; archived on new runs.
+  * convergence_history.csv and history.jsonl are written each iteration.
+  * Exit codes: 0 done, 1 error, 2 stopped unconverged, 3 TS check failed.
   * Energy-profile plotting requires matplotlib  (pip install matplotlib).
   * For HPC clusters: --vasp-cmd "mpirun -np 16 vasp_std"
   * Launching this program itself under mpirun (e.g. "mpirun -n 7 python -m
@@ -108,7 +124,8 @@ Notes
             "  init  -- interpolate images and run initial SP calculations\n"
             "  neb   -- CI-NEB geometry optimisation loop\n"
             "  all   -- init then neb  [default]\n"
-            "  plot  -- re-plot the energy profile from an existing run\n\n"
+            "  plot  -- re-plot the energy profile from an existing run\n"
+            "  verify -- phonon check of the current climbing image, converged or not\n\n"
             "Run with -h for the full option reference."
         ),
         epilog=_EPILOG,
@@ -120,9 +137,9 @@ Notes
         help="Print the yamatsumi version and exit",
     )
     p.add_argument(
-        "--phase", choices=["init", "neb", "all", "plot"], default="all",
+        "--phase", choices=["init", "neb", "all", "plot", "verify"], default="all",
         metavar="PHASE",
-        help="Workflow phase: init | neb | all (default) | plot",
+        help="Workflow phase: init | neb | all (default) | plot | verify",
     )
 
     struct = p.add_argument_group("Input structures")
@@ -157,6 +174,27 @@ Notes
     neb.add_argument(
         "--force-tol", type=float, default=DEFAULT_FORCE_TOL, metavar="TOL",
         help=f"Convergence threshold: max|F_NEB| [eV/Ang]  (default: {DEFAULT_FORCE_TOL})",
+    )
+    neb.add_argument(
+        "--path-force-tol", type=float, default=None, metavar="TOL",
+        help=(
+            "Convergence threshold for the images other than the climbing image "
+            "[eV/Ang]; the climbing image is held to --force-tol. Must not be "
+            "below --force-tol (docs/adr/0016)  (default: --force-tol)"
+        ),
+    )
+    neb.add_argument(
+        "--perturb-images", type=float, default=0.0, metavar="AMP",
+        help=(
+            "Displace the free atoms of the intermediate images by a seeded random "
+            "vector of at most AMP Ang before the first VASP call (Phase 1), so a "
+            "path started in a symmetric subspace can leave it (docs/adr/0019)  "
+            "(default: 0, off)"
+        ),
+    )
+    neb.add_argument(
+        "--seed", type=int, default=0, metavar="N",
+        help="Random seed for --perturb-images  (default: 0)",
     )
     neb.add_argument(
         "--step-size", type=float, default=DEFAULT_STEP_SIZE, metavar="DX",
@@ -232,8 +270,9 @@ Notes
     paths.add_argument(
         "--vasp-timeout", type=float, default=None, metavar="SEC",
         help=(
-            "Kill and treat as failed any single VASP invocation running "
-            "longer than SEC seconds  (default: no timeout)"
+            "Kill and treat as failed any single-point VASP invocation running "
+            "longer than SEC seconds. Does not apply to the phonon check; see "
+            "--phonon-timeout  (default: no timeout)"
         ),
     )
 
@@ -274,6 +313,48 @@ Notes
         ),
     )
 
+    ts_g.add_argument(
+        "--phonon-timeout", type=float, default=None, metavar="SEC",
+        help=(
+            "Kill and treat as failed a phonon (IBRION = 5) run longer than SEC "
+            "seconds. It runs 6N single points, so a --vasp-timeout sized for "
+            "one would kill it  (default: no timeout)"
+        ),
+    )
+    ts_g.add_argument(
+        "--phonon-potim", type=float, default=DEFAULT_PHONON_POTIM, metavar="ANG",
+        help=f"Finite-difference displacement (POTIM) [Ang]  (default: {DEFAULT_PHONON_POTIM})",
+    )
+    ts_g.add_argument(
+        "--phonon-nfree", type=int, default=DEFAULT_PHONON_NFREE, choices=[2, 4], metavar="N",
+        help=f"Displacements per direction (NFREE): 2 | 4  (default: {DEFAULT_PHONON_NFREE})",
+    )
+    ts_g.add_argument(
+        "--phonon-ediff", type=float, default=DEFAULT_PHONON_EDIFF, metavar="EV",
+        help=f"EDIFF of the phonon run [eV]  (default: {DEFAULT_PHONON_EDIFF:g})",
+    )
+    ts_g.add_argument(
+        "--phonon-atoms", default=None, metavar="LIST",
+        help=(
+            "Displace only these atoms (1-based, POSCAR order, e.g. 12,15-18). The "
+            "verdict is then 'consistent_partial' at best (docs/adr/0017)  "
+            "(default: every atom the NEB moves)"
+        ),
+    )
+    ts_g.add_argument(
+        "--phonon-radius", type=float, default=None, metavar="ANG",
+        help=(
+            "Also displace every free atom within ANG Ang (minimum image) of an "
+            "atom of --phonon-atoms  (default: none)"
+        ),
+    )
+    ts_g.add_argument(
+        "--rerun-phonon", action="store_true",
+        help=(
+            "With --phase verify, repeat the phonon run even if a finished one of "
+            "the same geometry exists (default: re-analyse it)"
+        ),
+    )
     ts_g.add_argument(
         "--skip-ts-verification", action="store_true",
         help=(
@@ -333,6 +414,39 @@ Notes
         ),
     )
     misc.add_argument(
+        "--max-walltime", type=float, default=None, metavar="HOURS",
+        help=(
+            "Stop the NEB loop at an iteration boundary when elapsed time plus the "
+            "longest iteration so far would exceed HOURS; exit code 2. The phonon "
+            "check is not held to it. A file named STOP in --work-dir stops the "
+            "loop the same way  (default: no limit)"
+        ),
+    )
+    misc.add_argument(
+        "--snapshot-interval", type=int, default=DEFAULT_SNAPSHOT_INTERVAL, metavar="N",
+        help=(
+            "Copy the image POSCARs to history/iter_NNNN/ every N iterations; 0 = "
+            f"never  (default: {DEFAULT_SNAPSHOT_INTERVAL})"
+        ),
+    )
+    misc.add_argument(
+        "--intermediate-min-tol", type=float, default=DEFAULT_INTERMEDIATE_MIN_TOL_MEV,
+        metavar="MEV",
+        help=(
+            "Warn when an intermediate image lies more than MEV meV below both "
+            "neighbours (a minimum along the path)  "
+            f"(default: {DEFAULT_INTERMEDIATE_MIN_TOL_MEV:g})"
+        ),
+    )
+    misc.add_argument(
+        "--reset-optimizer", action="store_true",
+        help=(
+            "With --resume, discard the saved optimizer state (velocities, "
+            "FIRE dt and alpha) and start the optimizer afresh, as yamatsumi "
+            "1.0.0a4 always did (docs/adr/0012)."
+        ),
+    )
+    misc.add_argument(
         "--log-interval", type=int, default=DEFAULT_LOG_INTERVAL, metavar="N",
         help=(
             f"Print the full energy profile every N iterations  "
@@ -361,103 +475,54 @@ Notes
     return p
 
 
-def validate_args(args) -> None:
+def explicit_dests(argv: Sequence[str]) -> Set[str]:
     """
-    Reject numeric CLI values that argparse's type= cannot catch but that
-    either crash outright or silently produce meaningless physics.
-
-    argparse only enforces that these parse as int/float, so every check
-    below corresponds to a value that is syntactically fine yet has no valid
-    interpretation:
-
-    * ``--log-interval 0`` reaches ``iteration % 0`` -> ZeroDivisionError.
-    * ``--vasp-timeout 0`` makes every VASP invocation time out instantly.
-    * ``--step-size`` of 0 never moves an image (so the run can never
-      converge); a negative value steps *along* the force's uphill direction
-      and diverges.
-    * ``--spring-const`` below 0 is an anti-restoring spring: images repel
-      along the path instead of staying evenly spaced. (Exactly 0 is a
-      legitimate "no spring" NEB variant and is allowed.)
-    * ``--force-tol`` of 0 or less can never be satisfied by a norm.
-    * ``--num-images`` below 1 leaves no intermediate image to optimise.
-
-    ``--temperature`` / ``--attempt-freq`` are deliberately not checked here:
-    they are consumed only by phase_neb, which validates them itself before
-    starting its (expensive) optimisation loop.
+    argparse dest names the user actually gave on the command line, as
+    opposed to those left at their defaults. The run manifest needs the
+    difference (docs/adr/0011): on --resume a flag that was not given is
+    inherited from the run, not reset to its default.
     """
-    positive_int   = [("--num-images", args.num_images),
-                      ("--max-iter", args.max_iter),
-                      ("--ci-start-iter", args.ci_start_iter),
-                      ("--log-interval", args.log_interval),
-                      ("--local-workers", args.local_workers)]
-    positive_float = [("--step-size", args.step_size),
-                      ("--force-tol", args.force_tol),
-                      ("--sd-alpha", args.sd_alpha),
-                      ("--quickmin-dt", args.quickmin_dt)]
-
-    for flag, value in positive_int:
-        if value < 1:
-            raise NEBError(f"{flag} must be at least 1 (got {value}).")
-    for flag, value in positive_float:
-        if value <= 0.0:
-            raise NEBError(f"{flag} must be positive (got {value}).")
-    if args.spring_const < 0.0:
-        raise NEBError(
-            f"--spring-const must not be negative (got {args.spring_const}); "
-            "a negative spring constant pushes images apart along the path "
-            "instead of keeping them evenly spaced."
-        )
-    # FIRE (Bitzek et al., PRL 97, 170201 (2006)) needs dt to grow on a
-    # downhill run (f_inc > 1), shrink on a reset (0 < f_dec < 1), and a
-    # mixing weight in (0, 1]. Out-of-range values froze every image
-    # (--fire-dt0 0), made dt run away on resets (--fire-f-dec 1.5), or
-    # flipped the velocity each step (--fire-alpha0 2).
-    fire_rules = [
-        ("--fire-dt0", args.fire_dt0, args.fire_dt0 > 0.0, "must be positive"),
-        ("--fire-dt-max", args.fire_dt_max, args.fire_dt_max >= args.fire_dt0,
-         f"must be at least --fire-dt0 ({args.fire_dt0})"),
-        ("--fire-f-inc", args.fire_f_inc, args.fire_f_inc > 1.0, "must be greater than 1"),
-        ("--fire-f-dec", args.fire_f_dec, 0.0 < args.fire_f_dec < 1.0, "must lie strictly between 0 and 1"),
-        ("--fire-alpha0", args.fire_alpha0, 0.0 < args.fire_alpha0 <= 1.0, "must lie in (0, 1]"),
-        ("--fire-f-alpha", args.fire_f_alpha, 0.0 < args.fire_f_alpha <= 1.0, "must lie in (0, 1]"),
-        ("--fire-n-min", args.fire_n_min, args.fire_n_min >= 0, "must not be negative"),
-    ]
-    for flag, value, ok, rule in fire_rules:
-        if not ok:
-            raise NEBError(f"{flag} {rule} (got {value}).")
-    if args.zero_mode_tol < 0.0:
-        raise NEBError(
-            f"--zero-mode-tol must not be negative (got {args.zero_mode_tol}); "
-            "use 0 for a sign-only imaginary-mode count."
-        )
-    if args.vasp_timeout is not None and args.vasp_timeout <= 0.0:
-        raise NEBError(
-            f"--vasp-timeout must be positive (got {args.vasp_timeout}); "
-            "omit it entirely for the default unbounded wait."
-        )
+    probe = build_parser()
+    for action in probe._actions:
+        action.default = argparse.SUPPRESS
+    return set(vars(probe.parse_args(list(argv))))
 
 
-def main() -> None:
-    parser = build_parser()
-    args   = parser.parse_args()
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Parse *argv* (default: sys.argv[1:]) and record which flags were given."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(argv)
+    args.explicit_flags = explicit_dests(argv)
+    return args
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """
+    Entry point. Returns the exit code (docs/adr/0015): 0 success, 2 stopped
+    unconverged, 3 converged but the TS check failed. Errors exit with 1.
+    """
+    args = parse_args(argv)
 
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
     comm = parallel.get_comm()
+    code = EXIT_OK
     try:
         validate_args(args)
         if args.phase in ("init", "all"):
             phase_init(args)
         if args.phase in ("neb", "all"):
-            phase_neb(args)
+            code = phase_neb(args)
         if args.phase == "plot":
             phase_plot(args)
+        if args.phase == "verify":
+            code = phase_verify(args)
     except NEBError as exc:
         logger.error(f"NEBError: {exc}")
         if parallel.is_parallel(comm):
             comm.Abort(1)
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
     except Exception:
         # Last-resort safety net: under MPI, an unanticipated exception on
         # one rank must not leave the others blocked forever at the next
@@ -467,7 +532,8 @@ def main() -> None:
         if parallel.is_parallel(comm):
             comm.Abort(1)
         raise
+    return code if isinstance(code, int) else EXIT_OK
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
