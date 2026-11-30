@@ -43,3 +43,14 @@ here as data, but no code path depends on it.
   which a tag appears twice is a mistake in either case
   ([ADR 0003](0003-unconverged-scf-is-a-hard-failure.md) takes the same
   stop-rather-than-guess position).
+
+## Fact check (VASP 6.6.1, 2026-11-30)
+
+Two single points on a 2-atom Si cell, `IBRION = 2`, with `NSW` assigned
+twice in opposite orders. VASP took the **first** assignment both times
+(`NSW = 0` then `NSW = 3`: one ionic step; `NSW = 3` then `NSW = 0`: the
+OUTCAR parameter list shows `NSW = 3` and two ionic steps were run) and
+printed no warning. yamatsumi 1.0.0a4 read the last assignment, so an INCAR
+of the second kind passed the single-point guard while VASP moved the ions.
+The risk this ADR guards against was real; the code does not depend on the
+answer, as decided above.

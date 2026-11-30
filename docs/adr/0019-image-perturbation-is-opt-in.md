@@ -35,3 +35,15 @@ worked in both validations.
 - Detect symmetric endpoints and perturb only then. Rejected: it needs a
   symmetry finder and a tolerance, for a case the check above already
   reports.
+
+## Clarification (2026-11-30, at implementation)
+
+The mean displacement is removed only when every atom is free. When some
+atoms are fixed, translating the free atoms together is a real
+displacement relative to the fixed ones, not a translation of the image,
+and removing it would cancel the whole perturbation of a single free atom.
+For an all-free cell the package draws the same random numbers in the same
+order as the Si7 validation script's own copy did, so seed 20260929
+reproduces the attempt-4 images bit for bit (tested). The H2/Cu(111)
+script's copy drew numbers for the H atoms only, so its seed no longer
+reproduces the 2026-10 stage-(b) images.

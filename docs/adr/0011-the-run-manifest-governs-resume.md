@@ -45,3 +45,15 @@ The stage-(b) run changed `--step-size` twice by stopping and resuming
   degraded one.
 - Refuse work directories without a manifest. Rejected: existing runs,
   including the multi-day stage-(b) run, would become unresumable.
+
+## Clarification (2026-11-30, at implementation)
+
+A structural flag that is not given on the command line is inherited from
+the manifest rather than compared with its default; only a value given
+explicitly and different from the manifest is an error. That is what makes
+the motivating case work: a run started with `--num-images 7` and resumed
+without the flag continues with 7. The same inheritance applies to
+`--phase plot` and `--phase verify`, which read the manifest but never
+write it. A non-resume `--phase neb` after a separate `--phase init` takes
+its tunable flags from the command line (defaults included) and records
+any difference from the manifest as a change.

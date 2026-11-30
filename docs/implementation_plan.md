@@ -1,7 +1,8 @@
 # Implementation plan: 1.0.0a4 to 1.0.0b1
 
-Status: agreed with the user on 2026-11-16. Nothing in this plan is
-implemented yet; the code is at 1.0.0a4 (275 tests passing).
+Status: agreed with the user on 2026-11-16; stages 1-3 implemented on
+2026-11-30 (see "Implementation status" at the end). The version number
+stayed 1.0.0a4 until the beta gate passed (2026-11-30); released as 1.0.0b1.
 
 Goal: a beta that the author and research group can rely on, on a
 workstation or inside a single HPC job. The work is the set of defects
@@ -131,3 +132,29 @@ validation stage.
 
 ADRs 0010 to 0019. History format, the verify phase, the warning limits and
 the phonon flags are specified here only: they are easy to change later.
+
+## Implementation status (2026-11-30)
+
+All items of stages 1-3 are implemented, on branch
+`feat/beta-implementation`, with tests. Deviations from the text above,
+each also recorded in the ADR named:
+
+| Item | Status | Note |
+|---|---|---|
+| 1.1 | done | VASP 6.6.1 uses the first of two assignments (ADR 0013, fact check) |
+| 1.2, 1.3 | done | structural flags not given are inherited, not compared with defaults (ADR 0011 clarification) |
+| 1.4 | done | checkpoint keyed on a SHA-256 of the image POSCARs; images read from disk every iteration (ADR 0012 notes); bit-identical resume tested for FIRE and Quick-Min, boundary and inside-VASP interruptions |
+| 1.5 | done | |
+| 1.6 | done | |
+| 1.7 | done | sign and units of the Hessian block confirmed on the existing Si7 and H2/Cu(111) OUTCARs (frequencies reproduced to 0.006 and 0.0001 meV); the mixed-element run is recorded in ADR 0014 |
+| 1.8, 1.9 | done | CHANGELOG.md |
+| 2.1 | done | mean removed only when every atom is free (ADR 0019 clarification); reproduces the Si7 attempt-4 displacements bit for bit |
+| 2.2 | done | a finished phonon run is recognised by its mode list and matching geometry and Selective Dynamics |
+| 2.3-2.6 | done | |
+| 2.7 | done | both scripts now call `--perturb-images`, `--phase verify`, and read `yamatsumi_result.json` |
+| 3.1, 3.2 | done | |
+| 3.3 | done | `neb.dat` layout and sign conventions checked against vtstscripts (ADR 0018) |
+| 3.4 | done | POTIM default 0.015 Ang confirmed on the VASP Wiki. WAVECAR is reused only when the single points used `ISYM = 0` or `-1`: IBRION = 5 uses no symmetry, so a symmetry-reduced k-point set would not match. Whether VASP would read a mismatched WAVECAR gracefully is UNCERTAIN and not relied on |
+
+Beta gate: passed on 2026-11-30 (fresh stage-(a) Si7 run, A1-A8 all PASS;
+see docs/real_vasp_validation.md, "Beta gate rerun").

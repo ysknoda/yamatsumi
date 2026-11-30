@@ -52,3 +52,39 @@ total above two hours is put to the user before the run.
 - Keep the printed eigenvector and document that the value is exact only
   for one element. Rejected: mixed-element paths (an adsorbate with a
   relaxing surface) are the ordinary case.
+
+## Fact check results (VASP 6.6.1, 2026-11-30)
+
+**Sign and units**, on the existing single-element phonon OUTCARs: the
+block holds dF/dx = -H in eV/Ang^2. Diagonalising -sym(block)/m reproduces
+VASP's frequency list to 0.006 meV (Si7 attempt 4, 21 modes) and 0.0001
+meV (stage-(b) climbing image, 6 modes).
+
+**Mixed-element run**, as decided above but with all 8 Cu atoms of the
+upper two layers free (the user chose this over 4 Cu after the 2 h
+projection was exceeded): the stage-(b) climbing image, H 2 + Cu 8 free,
+30 degrees of freedom, 61 single points, ENCUT 350 eV, 4x4x1 k-points,
+PREC = Normal, EDIFF = 1E-6, `NWRITE = 2`. Wall time 2 h 05 min (one timed
+single point first: 275 s). Every SCF reached EDIFF (61 of 61).
+
+- **Row labels number the atoms by their position in the POSCAR**: the free
+  atoms are POSCAR atoms 1, 2, 5, 6, 9, 10, 13, 14, 17, 18, interleaved with
+  fixed ones, and the block is labelled `1X` ... `18Z` with exactly those
+  numbers. This is the convention `phonon._dof_indices` implements.
+- **The printed eigenvectors are those of the mass-weighted dynamical
+  matrix**, normalised to 1, not divided by sqrt(mass): over all 30 modes
+  the smallest overlap with an eigenvector of M^-1/2 H M^-1/2 built from the
+  block is 1.00000000, while the displacement reading (divided by sqrt(m))
+  gives overlaps down to 0.644. The premise held at 85% above is confirmed.
+- Frequencies from the block with the masses of the parameter summary
+  (`POMASS = 1.00 63.55`) reproduce VASP's list to 0.0009 meV; one
+  imaginary mode at 64.45 meV.
+- On this system the Cartesian unstable mode and the printed eigenvector
+  of the imaginary mode overlap by 0.981: the quantity 1.0.0a4 reported
+  could not exceed 0.981 here even for a perfectly converged path. The
+  stage-(b) value of 0.9776 (H only free) is unaffected, since one mass
+  makes the two eigenvectors equal.
+
+Excerpts committed under ADR 0007: the Hessian and eigenvector blocks, the
+`POMASS` summary line, and the phonon POSCAR (written by yamatsumi), in
+`tests/fixtures/real_vasp_excerpts/h2cu111_mixed_partial_*`.

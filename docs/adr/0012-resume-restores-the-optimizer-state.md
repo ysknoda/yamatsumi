@@ -39,3 +39,18 @@ warning instead of being applied to the wrong geometry.
   uninterrupted one.
 - Reset by default and restore on request. Rejected: the transparent
   behaviour should be the one that needs no flag.
+
+## Implementation notes (2026-11-30)
+
+- The checkpoint fingerprints the intermediate image POSCARs (SHA-256 of
+  their text) instead of relying on the iteration number alone, so a kill
+  between writing the POSCARs and writing the checkpoint is detected.
+- The image geometries are read back from disk at the start of every
+  iteration, in uninterrupted runs too. 1.0.0a4 kept the optimizer's
+  unrounded in-memory positions between iterations in serial runs; those
+  differ from the 16-decimal POSCAR text in the last bits, which alone would
+  make a resumed run differ from an uninterrupted one. The geometry VASP
+  evaluated is the one on disk, so this is also the more faithful choice.
+- The acceptance test passes for FIRE and Quick-Min, with the interruption
+  at an iteration boundary and inside a VASP call
+  (`tests/test_beta_workflow.py`).

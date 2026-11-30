@@ -45,3 +45,16 @@ they were, and remain, climbing-image `TOTEN` differences.
   surface's saddle. Printing both lets the reader see the difference.
 - Report the spline maximum. Rejected: it is an interpolation, and with a
   converged climbing image it adds nothing.
+
+## Check against the VTST sources (2026-11-30)
+
+The `neb.dat` layout and conventions were checked against vtstscripts on
+GitHub before the file name was used: `nebbarrier.pl` writes
+`printf "%3i %12.6f %12.6f %12.6f %3i"` with image index, cumulative
+distance, energy relative to image 0, force along the path and the
+directory number; `nebforces.pl` prints F.tau with tau pointing towards
+increasing image index, and the endpoints use the one-sided direction to
+their neighbour; `nebspline.pl` builds a cubic Hermite spline with
+dE/dR = -F at every image. yamatsumi follows all three. One difference
+remains: VTST reads the intermediate images' F.tau from VASP's own
+`NEB: projections` line, yamatsumi computes it from its own tangent.

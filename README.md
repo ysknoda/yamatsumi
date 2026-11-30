@@ -1,6 +1,6 @@
 # yamatsumi
 
-> **Alpha release.** This project is under active development.
+> **Beta release.** This project is under active development.
 > Interfaces, behavior, and output formats may change without notice
 > between releases, and it has not yet been broadly tested. Do not
 > rely on it for production use.
@@ -50,6 +50,12 @@ mpirun -n 7 python -m yamatsumi --phase all --num-images 5
 
 # Re-plot from an existing run:
 yamatsumi --phase plot --work-dir NEB_run
+
+# Continue an interrupted run (flags not given are taken from the run):
+yamatsumi --phase neb --resume --max-iter 300
+
+# Phonon check of the current climbing image, converged or not:
+yamatsumi --phase verify
 ```
 
 Run `yamatsumi -h` for the full option reference. `CopyDir` must contain
@@ -60,6 +66,28 @@ VASP defaults if the tags are absent) -- `yamatsumi` checks this at startup
 and stops with an explanatory error otherwise, since it drives atom
 positions externally; pass `--allow-vasp-relaxation` to skip the check for
 an intentionally non-standard setup.
+
+## How a run ends
+
+| exit code | meaning |
+|---|---|
+| 0 | converged, and the TS check passed (or was skipped on request) |
+| 1 | error (bad input, a failed VASP run, ...) |
+| 2 | stopped unconverged: `--max-iter`, a `STOP` file, or `--max-walltime` |
+| 3 | converged, but the TS check failed or its phonon run failed |
+
+Every run that ends writes `yamatsumi_result.json` and
+`yamatsumi_result.txt` (both say whether the path converged), `neb.dat`
+(VTST column layout) and the energy-profile plot. The climbing-image
+geometry is `TS_POSCAR` for a converged run and `CI_POSCAR` otherwise.
+Create a file named `STOP` in the work directory to stop cleanly at the
+next iteration boundary; `--resume` continues from there, with the
+optimizer state restored (docs/adr/0012) and the flags of the run taken
+from `yamatsumi_run.json` unless given again (docs/adr/0011).
+
+Other files in the work directory: `convergence_history.csv` and
+`history.jsonl` (one record per iteration), `history/iter_NNNN/` (image
+POSCARs, every `--snapshot-interval` iterations), `optimizer_state.json`.
 
 ## Reaction-path analysis features
 
@@ -72,27 +100,49 @@ yamatsumi --phase init --path-interpolation idpp
 yamatsumi --phase all --rate-estimate arrhenius --temperature 300
 ```
 
-On convergence, if the phonon verification finds exactly one imaginary
-frequency, `yamatsumi` also parses that mode's eigenvector and reports its
-alignment with the NEB tangent at the climbing image
-(`Eigenvector-tangent alignment` in `yamatsumi_result.txt`, 1.0 = the
-saddle's unstable direction exactly matches the intended reaction
-coordinate) -- a diagnostic for whether the transition state found is the
-one the path was actually aiming for, not just "some" saddle point.
+```bash
+# Separate threshold for the images other than the climbing image:
+yamatsumi --phase all --force-tol 0.02 --path-force-tol 0.05
+
+# Seeded perturbation of the intermediate images, for endpoints related by
+# symmetry (a path held in a symmetric subspace reaches a higher-order saddle):
+yamatsumi --phase all --perturb-images 0.05 --seed 1
+
+# Partial-Hessian TS check: displace only atoms 12 and 15-18 and the free
+# atoms within 3 Ang of them (verdict at best 'consistent_partial'):
+yamatsumi --phase verify --phonon-atoms 12,15-18 --phonon-radius 3.0
+```
+
+On convergence the climbing image gets a finite-difference phonon check
+(IBRION = 5). Its verdict is one of `verified` (exactly one imaginary mode
+in the Hessian of every atom the NEB moves), `consistent_partial` (exactly
+one in a partial Hessian; consistent with, not proof of, a first-order
+saddle), `failed` or `not_checked` (docs/adr/0017). With one imaginary mode,
+`yamatsumi` also reports the alignment of the unstable direction with the
+NEB tangent (`Eigenvector-tangent alignment`, 1.0 = exactly along the
+intended reaction coordinate), computed from the Cartesian Hessian VASP
+prints (docs/adr/0014). The result also gives the barrier from
+`energy(sigma->0)` beside the TOTEN one, and warns about a smearing entropy
+above 1 meV/atom, endpoints relaxed less tightly than `--force-tol`, and
+intermediate minima along the path.
 
 ## VASP execution robustness
 
 - A VASP run is only accepted if it exits 0 **and** its log contains no
   known fatal-error banner (some VASP failures do not set a nonzero exit
   code).
-- `--vasp-timeout SEC` kills and fails a single VASP invocation that runs
-  longer than `SEC` seconds (default: unbounded, the previous behaviour).
+- `--vasp-timeout SEC` kills and fails a single-point VASP invocation that
+  runs longer than `SEC` seconds; `--phonon-timeout SEC` does the same for
+  the phonon run (default for both: unbounded).
+- `CopyDir/INCAR` may assign each tag only once: VASP uses the first of two
+  assignments, so a repeated tag is refused (docs/adr/0013).
 - A stale `OUTCAR`/`CONTCAR` left behind by a crashed or interrupted run is
   always removed before the directory is reused, so it can never be
   silently mistaken for a fresh result.
 - `--resume` re-runs VASP for any image whose `OUTCAR` is missing or holds
   no finished, SCF-converged step, so a run killed inside a VASP call can be
-  continued.
+  continued. A resumed run gives the same path, bit for bit, as one that was
+  never interrupted (docs/adr/0012).
 - Run one VASP job per machine at a time. On macOS with Open MPI 5, a run
   twice ended with exit code 1 and no message exactly when another
   `mpirun` started (see `docs/real_vasp_validation.md`).
@@ -108,84 +158,32 @@ required. See `examples/muller_brown_demo/README.md`.
 
 ```
 yamatsumi/
-  poscar.py, geometry.py       POSCAR I/O and coordinate transforms
-  outcar.py                    OUTCAR parsers (energy, forces, frequencies, eigenvectors)
-  interpolate.py                MIC linear and IDPP image interpolation
-  neb_forces.py, optimizers.py   NEB force engine and SD/Quick-Min/FIRE steppers
-  constraints.py                 Selective Dynamics (fixed-atom) mask helpers
-  parallel.py, vasp_runner.py     mpi4py / thread-pool / serial VASP dispatch
-  numba_shims.py                  optional numba JIT with a no-op fallback
-  phonon.py                        TS verification + eigenvector-tangent alignment
-  kinetics.py                       activation barriers, Arrhenius rate estimate
-  plotting.py                       energy-profile plotting
-  phases/                           init / neb / plot workflow phases
-  cli.py                             argument parser and entry point
-tests/                                pytest suite, incl. a mock-VASP fixture
-examples/muller_brown_demo/            self-contained no-VASP-required demo
-docs/real_vasp_validation.md            manual validation procedure with real VASP
+  poscar.py, geometry.py        POSCAR I/O and coordinate transforms
+  incar.py                      INCAR reading and editing, one assignment at a time
+  outcar.py                     OUTCAR parsers (energy, forces, entropy, phonons, Hessian)
+  interpolate.py                MIC linear and IDPP interpolation, image perturbation
+  neb_forces.py, optimizers.py  NEB force engine and SD/Quick-Min/FIRE steppers
+  constraints.py                Selective Dynamics (fixed-atom) mask helpers
+  parallel.py, vasp_runner.py   mpi4py / thread-pool / serial VASP dispatch
+  numba_shims.py                optional numba JIT with a no-op fallback
+  phonon.py                     TS verification, partial Hessian, alignment
+  profile.py                    path length, force along the path, Hermite spline, neb.dat
+  kinetics.py                   activation barriers, Arrhenius rate estimate
+  plotting.py                   energy-profile plotting
+  run_manifest.py               yamatsumi_run.json: how a run was started and changed
+  checkpoint.py                 optimizer state saved for --resume
+  results.py, history.py        result files, per-iteration history
+  validation.py                 semantic checks of the command line
+  phases/                       init / neb / plot / verify workflow phases
+  cli.py                        argument parser and entry point
+tests/                          pytest suite, incl. a mock-VASP fixture
+examples/muller_brown_demo/     self-contained no-VASP-required demo
+docs/adr/                       architecture decision records
+docs/real_vasp_validation.md    validation against real VASP
 ```
 
-## Notes on this version
-
-Earlier single-file versions of this script had three correctness issues,
-fixed here:
-
-- Non-orthogonal lattices (hexagonal, monoclinic, triclinic, or any sheared
-  cell) previously had their Cartesian<->Direct coordinate conversion
-  silently corrupted on every optimiser step. Fixed; regression-tested in
-  `tests/test_geometry.py`.
-- The POSCAR "universal scaling factor" (including VASP's negative-scale
-  "target cell volume" convention) was not applied consistently; it is now
-  resolved and baked into the lattice once at parse time. Regression-tested
-  in `tests/test_poscar.py`.
-- Selective Dynamics (per-atom fixed/free flags, e.g. a frozen slab bottom
-  layer) were parsed but then silently discarded. They are now preserved
-  through read/write and enforced throughout the NEB force engine and every
-  optimiser. Regression-tested in `tests/test_poscar.py` /
-  `tests/test_neb_forces.py` / `tests/test_optimizers.py`.
-
-A later code-quality audit found and fixed two further issues:
-
-- **`--optimizer quickmin`** applied its adaptive `step_size / max_force`
-  scale factor to the position update twice (once implicitly, via the
-  velocity it had already been folded into; once again explicitly). This was
-  invisible for O(1) eV/Ang forces but caused the displacement to blow up
-  well past the `--step-size` cap as the force on an image shrank towards
-  convergence (e.g. a 1e-4 eV/Ang residual force with the default
-  `--step-size 0.05` produced a 25 Ang single-step displacement -- 500x the
-  intended cap). Fixed; regression-tested in `tests/test_optimizers.py`.
-  Neither the Muller-Brown/double-well integration tests nor the demo use
-  `quickmin` (both use `fire`), which is why this was not caught earlier --
-  any past run using `--optimizer quickmin` should be re-checked.
-- `--rate-estimate arrhenius` with a non-positive `--temperature` (or
-  `--attempt-freq`) raised an uninformative `ZeroDivisionError` deep inside
-  `finalize()`, i.e. only after a full (potentially hours-long) NEB run had
-  already converged. Both are now validated eagerly at the start of Phase 2,
-  before the optimisation loop runs. Regression-tested in
-  `tests/test_kinetics.py` / `tests/test_neb_phase.py`.
-
-A second audit pass added the following, all regression-tested:
-
-- **Resuming a run that had used up every iteration** (`--phase neb --resume`
-  after a previous run hit `--max-iter` without converging -- exactly the
-  situation `--resume` exists for) crashed with a bare `IndexError`, because
-  the iteration range came out empty and the final report had no energies to
-  print. It now stops with a message saying so and telling you to raise
-  `--max-iter`.
-- **Numeric CLI values are validated up front.** `--log-interval 0` used to
-  crash with `ZeroDivisionError` on the first iteration; a non-positive
-  `--step-size` silently either froze the path (0) or drove it *uphill*
-  (negative); a negative `--spring-const` silently pushed images apart along
-  the path; `--vasp-timeout 0` made every VASP call time out instantly. These
-  and the other numeric flags are now rejected with an explanatory error
-  before any phase starts. (`--spring-const 0` remains allowed -- it is a
-  legitimate "no spring" variant.)
-- **`--path-interpolation idpp` with a duplicated atom** in an endpoint
-  POSCAR produced NaN coordinates silently (IDPP weights atom pairs by
-  `1/d^4`, so a zero separation makes the weight infinite and NaN then
-  propagates through the relaxation without raising). It now reports which
-  two atoms coincide. Plain linear interpolation never used interatomic
-  distances and was unaffected.
+Changes between versions, including the fixes listed in this README up to
+1.0.0a4, are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Testing
 
