@@ -37,8 +37,14 @@ unstable pair must lie lower, whatever its geometry. The TS position
 relative to the midpoint is still reported, as data only.
 
 Before the NEB the intermediate images are randomly perturbed (--perturb,
---seed): otherwise the path keeps the endpoints' C3v symmetry and CI-NEB
-reaches a higher-order saddle (see perturb_images()).
+--seed, passed to yamatsumi --perturb-images / --seed): otherwise the path
+keeps the endpoints' C3v symmetry and CI-NEB reaches a higher-order saddle
+(docs/adr/0019). yamatsumi's perturbation draws the same random numbers in
+the same order as this script's own copy did for attempt 4, so a given seed
+gives the same displacements.
+
+The evaluation reads yamatsumi_result.json and yamatsumi's exit codes
+(docs/adr/0015) rather than parsing the text result.
 
 Stages are checkpointed: rerunning the script skips any stage whose output
 already exists, and an interrupted NEB is continued with --resume.
@@ -71,13 +77,17 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from yamatsumi.directories import get_image_dirs
-from yamatsumi.geometry import cartesian_to_direct, direct_to_cartesian, mic_displacement
+from yamatsumi.geometry import (
+    cartesian_to_direct,
+    direct_to_cartesian,
+    mic_displacement,
+)
 from yamatsumi.outcar import (
     parse_energy_from_outcar,
     scf_convergence_problem,
 )
 from yamatsumi.poscar import read_poscar, write_poscar
-from yamatsumi.vasp_runner import run_vasp_for_images
+from yamatsumi.results import read_result
 
 NUM_IMAGES = 4  # even, so no image starts on the symmetric saddle
 RUN_OUTPUT_DIRS = ("relax_init", "neb")
@@ -179,8 +189,10 @@ def prepare(work: Path) -> None:
 
 def _migrating_atom(ideal_init, ideal_final) -> tuple[int, np.ndarray]:
     """Index of the one atom that moves, and its Cartesian hop vector."""
-    hop = direct_to_cartesian(mic_displacement(ideal_init.positions, ideal_final.positions),
-                              ideal_init.lattice)
+    hop = direct_to_cartesian(
+        mic_displacement(ideal_init.positions, ideal_final.positions),
+        ideal_init.lattice,
+    )
     k = int(np.argmax(np.linalg.norm(hop, axis=1)))
     return k, hop[k]
 
@@ -215,17 +227,24 @@ def inverted_final(ideal_init, ideal_final, relaxed_init):
     lat = ideal_init.lattice
     k, _ = _migrating_atom(ideal_init, ideal_final)
     centre = ideal_init.positions[k] + 0.5 * mic_displacement(
-        ideal_init.positions[k], ideal_final.positions[k])
-    delta = mic_displacement(ideal_init.positions, relaxed_init.positions)  # relaxation, per atom
+        ideal_init.positions[k], ideal_final.positions[k]
+    )
+    delta = mic_displacement(
+        ideal_init.positions, relaxed_init.positions
+    )  # relaxation, per atom
     positions = np.empty_like(relaxed_init.positions)
     used = set()
     for i in range(len(positions)):
         target = 2.0 * centre - ideal_final.positions[i]
-        gaps = np.linalg.norm(direct_to_cartesian(
-            mic_displacement(ideal_init.positions, target), lat), axis=1)
+        gaps = np.linalg.norm(
+            direct_to_cartesian(mic_displacement(ideal_init.positions, target), lat),
+            axis=1,
+        )
         j = int(np.argmin(gaps))
         if gaps[j] > 1e-6 or j in used:
-            raise SystemExit(f"inversion does not map the lattice onto itself (atom {i + 1})")
+            raise SystemExit(
+                f"inversion does not map the lattice onto itself (atom {i + 1})"
+            )
         used.add(j)
         positions[i] = ideal_final.positions[i] - delta[j]
     return relaxed_init.with_positions(positions)
@@ -240,48 +259,37 @@ def relax(work: Path, vasp_cmd: str, potcar: Path, kick_ang: float) -> None:
     else:
         run_dir = work / "relax_init"
         stage_inputs(run_dir, INCAR_RELAX, potcar)
-        write_poscar(str(run_dir / "POSCAR"), kicked_init(ideal_init, ideal_final, kick_ang))
-        log(f"relax: relaxing the initial endpoint (migrating atom kicked {kick_ang} Ang)")
+        write_poscar(
+            str(run_dir / "POSCAR"), kicked_init(ideal_init, ideal_final, kick_ang)
+        )
+        log(
+            f"relax: relaxing the initial endpoint (migrating atom kicked {kick_ang} Ang)"
+        )
         with open(run_dir / "vasp_run.log", "w") as fh:
-            rc = subprocess.run(shlex.split(vasp_cmd), cwd=run_dir, stdout=fh,
-                                stderr=subprocess.STDOUT).returncode
+            rc = subprocess.run(
+                shlex.split(vasp_cmd), cwd=run_dir, stdout=fh, stderr=subprocess.STDOUT
+            ).returncode
         problem = scf_convergence_problem(run_dir / "OUTCAR")
-        text = (run_dir / "OUTCAR").read_text(errors="replace") if (run_dir / "OUTCAR").exists() else ""
+        text = (
+            (run_dir / "OUTCAR").read_text(errors="replace")
+            if (run_dir / "OUTCAR").exists()
+            else ""
+        )
         if rc != 0 or problem is not None or RELAX_DONE_MARKER not in text:
-            raise SystemExit(f"relax_init failed: rc={rc}, SCF: {problem}, "
-                             f"ionic convergence reached: {RELAX_DONE_MARKER in text}")
+            raise SystemExit(
+                f"relax_init failed: rc={rc}, SCF: {problem}, "
+                f"ionic convergence reached: {RELAX_DONE_MARKER in text}"
+            )
         shutil.copy(run_dir / "CONTCAR", out_init)
-        log(f"relax: initial endpoint E = {parse_energy_from_outcar(run_dir / 'OUTCAR'):.8f} eV")
+        log(
+            f"relax: initial endpoint E = {parse_energy_from_outcar(run_dir / 'OUTCAR'):.8f} eV"
+        )
     if out_final.exists():
         log("relax: POSCAR_final already present, skipping")
         return
     relaxed = read_poscar(str(out_init))
     write_poscar(str(out_final), inverted_final(ideal_init, ideal_final, relaxed))
     log("relax: final endpoint written as the inversion image of the initial one")
-
-
-def perturb_images(neb: Path, max_ang: float, seed: int) -> None:
-    """
-    Displace every atom of the intermediate images by a random vector of at
-    most *max_ang* Ang, reproducibly for a given *seed*; endpoints are kept.
-
-    Endpoints related by inversion make the interpolated path, and every NEB
-    force along it, keep the C3v symmetry about the hop axis, so CI-NEB can
-    only reach the symmetric stationary point: in attempt 3 (2026-09-29) that
-    was a saddle with three imaginary modes, two of them a degenerate pair
-    orthogonal to the path. Any off-axis component lets the path leave that
-    subspace. The mean displacement is removed so no image is translated.
-    """
-    rng = np.random.default_rng(seed)
-    for idir in get_image_dirs(neb, NUM_IMAGES)[1:-1]:
-        poscar = read_poscar(str(idir / "POSCAR"))
-        d = rng.normal(size=poscar.positions.shape)
-        d *= (rng.uniform(0.0, 1.0, size=len(d)) / np.linalg.norm(d, axis=1))[:, None]
-        d -= d.mean(axis=0)
-        d *= max_ang / np.linalg.norm(d, axis=1).max()
-        cart = direct_to_cartesian(poscar.positions, poscar.lattice) + d
-        write_poscar(str(idir / "POSCAR"),
-                     poscar.with_positions(cartesian_to_direct(cart, poscar.lattice)))
 
 
 def yamatsumi(argv: list[str], log_path: Path) -> int:
@@ -296,8 +304,8 @@ def yamatsumi(argv: list[str], log_path: Path) -> int:
 
 def run_neb(work: Path, vasp_cmd: str, potcar: Path, args) -> None:
     neb = work / "neb"
-    if (neb / "yamatsumi_result.txt").exists():
-        log("neb: result already present, skipping")
+    if _converged(neb):
+        log("neb: converged result already present, skipping")
         return
     copy_dir = work / "CopyDir"
     stage_inputs(copy_dir, INCAR_NEB, potcar)
@@ -320,21 +328,26 @@ def run_neb(work: Path, vasp_cmd: str, potcar: Path, args) -> None:
     ]
     log_path = work / "yamatsumi.log"
     if not (neb / "convergence_history.csv").exists():
-        # Phase 1 is split so the images can be perturbed before VASP sees
-        # them: stage without running VASP, perturb, then run the initial
-        # single points exactly as Phase 1 would.
-        if yamatsumi(["--phase", "init", "--dry-run", *common], log_path) != 0:
-            raise SystemExit("neb: staging the images failed; see yamatsumi.log")
-        perturb_images(neb, args.perturb, args.seed)
-        log(f"neb: intermediate images perturbed by up to {args.perturb} Ang "
-            f"(seed {args.seed})")
-        run_vasp_for_images(get_image_dirs(neb, NUM_IMAGES), vasp_cmd)
-        log(f"neb: part 1, stopping after {args.interrupt_after} iterations (A7)")
-        yamatsumi(
-            ["--phase", "neb", "--max-iter", str(args.interrupt_after), *common],
+        log(
+            f"neb: part 1, images perturbed by up to {args.perturb} Ang (seed "
+            f"{args.seed}), stopping after {args.interrupt_after} iterations (A7)"
+        )
+        rc = yamatsumi(
+            [
+                "--phase",
+                "all",
+                "--max-iter",
+                str(args.interrupt_after),
+                "--perturb-images",
+                str(args.perturb),
+                "--seed",
+                str(args.seed),
+                *common,
+            ],
             log_path,
         )
-    if (neb / "yamatsumi_result.txt").exists():
+        log(f"neb: part 1 finished with exit code {rc} (2 = stopped unconverged)")
+    if _converged(neb):
         log("neb: converged before the interruption point, so A7 is not exercised")
         return
     log(f"neb: part 2, --resume up to --max-iter {args.max_iter}")
@@ -345,22 +358,9 @@ def run_neb(work: Path, vasp_cmd: str, potcar: Path, args) -> None:
     log(f"neb: finished with exit code {rc}")
 
 
-def _result_fields(text: str) -> dict:
-    fields, freqs, in_freqs = {}, [], False
-    for line in text.splitlines():
-        if in_freqs:
-            parts = line.split()
-            if len(parts) >= 3 and parts[0].isdigit() and parts[2] == "meV":
-                freqs.append(float(parts[1]))
-                continue
-            in_freqs = False
-        if "All frequencies (meV)" in line:
-            in_freqs = True
-        elif ":" in line:
-            key, _, value = line.partition(":")
-            fields[key.strip()] = value.strip()
-    fields["frequencies"] = freqs
-    return fields
+def _converged(neb: Path) -> bool:
+    result = read_result(neb)
+    return bool(result and result["converged"])
 
 
 def current_run_outcars(work: Path) -> list:
@@ -380,12 +380,12 @@ def evaluate(work: Path, args) -> dict:
     rows = list(csv.DictReader(open(neb / "convergence_history.csv")))
     iters = [int(r["iteration"]) for r in rows]
     max_f = [float(r["max_force_eV_per_Ang"]) for r in rows]
-    result_path = neb / "yamatsumi_result.txt"
-    res = _result_fields(result_path.read_text()) if result_path.exists() else {}
+    res = read_result(neb) or {}
+    ts = res.get("ts_verification", {})
     data.update(iterations=len(rows), final_max_force=max_f[-1] if max_f else None)
 
     crit["A1_converged"] = bool(
-        result_path.exists() and max_f and max_f[-1] < args.force_tol
+        res.get("converged") and max_f and max_f[-1] < args.force_tol
     )
 
     outcars = current_run_outcars(work)
@@ -410,12 +410,12 @@ def evaluate(work: Path, args) -> dict:
     k = int(np.argmax(np.linalg.norm(d, axis=1)))
     ts_path = neb / "TS_POSCAR"
     if ts_path.exists():
-        ts = read_poscar(str(ts_path))
+        ts_geom = read_poscar(str(ts_path))
         midpoint = init.positions[k] + 0.5 * mic_displacement(
             init.positions[k], final.positions[k]
         )
         off = direct_to_cartesian(
-            mic_displacement(midpoint, ts.positions[k]), init.lattice
+            mic_displacement(midpoint, ts_geom.positions[k]), init.lattice
         )
         axis = d[k] / np.linalg.norm(d[k])
         along = float(off @ axis)
@@ -423,25 +423,25 @@ def evaluate(work: Path, args) -> dict:
         data["ts_distance_from_bond_midpoint_Ang"] = float(np.linalg.norm(off))
         data["ts_distance_from_bisecting_plane_Ang"] = abs(along)
         data["ts_distance_from_hop_axis_Ang"] = float(
-            np.linalg.norm(off - along * axis))
-    forward = res.get("Forward  activation barrier")
+            np.linalg.norm(off - along * axis)
+        )
+    forward = res.get("barriers", {}).get("forward_eV")
     crit["A4_below_symmetric_saddle"] = bool(
-        forward and float(forward.split()[0]) < SYMMETRIC_SADDLE_BARRIER_EV
+        forward is not None and forward < SYMMETRIC_SADDLE_BARRIER_EV
     )
 
-    n_imag = int(res.get("Imaginary frequencies found", -1))
-    n_zero = next(
-        (int(v) for key, v in res.items() if key.startswith("Zero modes")), -1
+    n_imag = (
+        ts.get("n_imaginary", -1) if not ts.get("verification_skipped", True) else -1
     )
-    data.update(n_imaginary=n_imag, n_zero_modes=n_zero)
+    n_zero = (
+        ts.get("n_zero_modes", -1) if not ts.get("verification_skipped", True) else -1
+    )
+    data.update(n_imaginary=n_imag, n_zero_modes=n_zero, ts_verdict=ts.get("verdict"))
     crit["A5_one_imaginary_three_zero"] = n_imag == 1 and n_zero == 3
 
-    alignment = (
-        float(res["Eigenvector-tangent alignment"].split()[0])
-        if "Eigenvector-tangent alignment" in res
-        else None
-    )
+    alignment = ts.get("eigenvector_tangent_alignment")
     data["eigenvector_tangent_alignment"] = alignment
+    data["alignment_source"] = ts.get("alignment_source")
     crit["A6_alignment"] = alignment is not None and alignment >= 0.9
 
     data["iteration_numbers_continuous"] = iters == list(range(1, len(iters) + 1))
@@ -473,7 +473,7 @@ def evaluate(work: Path, args) -> dict:
     crit["A8_entropy_small"] = data["max_abs_TS_meV_per_atom"] < 1.0
 
     # ADR 0006 calibration data: the three smallest |nu| are the translations.
-    freqs = sorted(res.get("frequencies", []), key=abs)
+    freqs = sorted(ts.get("frequencies", []), key=abs)
     if len(freqs) >= 5:
         acoustic = max(abs(f) for f in freqs[:3])
         real = [f for f in freqs[3:] if f > 0]
@@ -491,8 +491,9 @@ def evaluate(work: Path, args) -> dict:
         )
 
     data["barriers_eV"] = dict(
-        forward=res.get("Forward  activation barrier"),
-        backward=res.get("Backward activation barrier"),
+        forward=res.get("barriers", {}).get("forward_eV"),
+        backward=res.get("barriers", {}).get("backward_eV"),
+        forward_sigma0=res.get("barriers", {}).get("forward_sigma0_eV"),
     )
     report["passed"] = all(crit.values())
     return report
@@ -538,17 +539,23 @@ def main() -> None:
         help="Iterations before the deliberate interruption tested by A7 (default: 10)",
     )
     p.add_argument(
-        "--kick", type=float, default=0.1,
+        "--kick",
+        type=float,
+        default=0.1,
         help="Push of the migrating atom along the hop before relaxing the initial "
         "endpoint, in Ang (default: 0.1); see kicked_init()",
     )
     p.add_argument(
-        "--perturb", type=float, default=0.05,
+        "--perturb",
+        type=float,
+        default=0.05,
         help="Largest random displacement of an intermediate-image atom before "
-        "the NEB, in Ang (default: 0.05); see perturb_images()",
+        "the NEB, in Ang (default: 0.05); passed to yamatsumi --perturb-images",
     )
     p.add_argument(
-        "--seed", type=int, default=20260929,
+        "--seed",
+        type=int,
+        default=20260929,
         help="Seed of the image perturbation (default: 20260929)",
     )
     p.add_argument(
@@ -599,8 +606,12 @@ def main() -> None:
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         # A run that stopped early lacks some outputs: report that instead
         # of a traceback, so the failure itself stays visible.
-        report = {"criteria": {}, "data": {}, "passed": False,
-                  "evaluation_error": f"{type(exc).__name__}: {exc}"}
+        report = {
+            "criteria": {},
+            "data": {},
+            "passed": False,
+            "evaluation_error": f"{type(exc).__name__}: {exc}",
+        }
         log(f"evaluation incomplete: {report['evaluation_error']}")
     (work / "validation_report.json").write_text(json.dumps(report, indent=2))
     for name, ok in report["criteria"].items():

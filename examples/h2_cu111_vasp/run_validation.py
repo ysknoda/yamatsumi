@@ -15,6 +15,15 @@ The run has two parts, so that the setting scan can be reviewed (and the
                 Writes prep_report.json and stops.
   --part neb    endpoints, the CI-NEB (killed once inside a VASP call and
                 finished with --resume), and criteria B1-B8.
+  --part ts-phonon
+                yamatsumi --phase verify on the current climbing image
+                (ADR 0009 Amendment 4), converged path or not.
+
+The H atoms of the intermediate images are perturbed with yamatsumi's own
+--perturb-images / --seed (docs/adr/0019). Since yamatsumi 1.0.0b1 that
+draws random numbers for every atom and zeroes the fixed ones, so the same
+seed no longer reproduces the displacements of the 2026-10 stage-(b) run,
+which drew them for the H atoms only.
 
 Acceptance criteria, fixed before the run (ADR 0009):
 
@@ -66,7 +75,7 @@ from yamatsumi.geometry import (
 )
 from yamatsumi.outcar import parse_energy_from_outcar, scf_convergence_problem
 from yamatsumi.poscar import Poscar, read_poscar, write_poscar
-from yamatsumi.vasp_runner import run_vasp_for_images
+from yamatsumi.results import read_result
 
 # --- SBH17 reference data (J. Chem. Theory Comput. 2023, 19, 245) ----------
 SBH17_HIGH_EV = 0.478  # Table 5, PBE, high algorithm
@@ -644,23 +653,6 @@ def part_prep(work: Path, cmd: str, potcar_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def perturb_h(neb: Path, max_ang: float, seed: int) -> None:
-    """Seeded random displacement of at most *max_ang* on the free (H) atoms."""
-    rng = np.random.default_rng(seed)
-    for idir in get_image_dirs(neb, NUM_IMAGES)[1:-1]:
-        p = read_poscar(str(idir / "POSCAR"))
-        free = p.selective_dynamics.all(axis=1)
-        d = np.zeros_like(p.positions)
-        v = rng.normal(size=(int(free.sum()), 3))
-        v *= (rng.uniform(0.0, 1.0, size=len(v)) / np.linalg.norm(v, axis=1))[:, None]
-        v *= max_ang / np.linalg.norm(v, axis=1).max()
-        d[free] = v
-        cart = direct_to_cartesian(p.positions, p.lattice) + d
-        write_poscar(
-            str(idir / "POSCAR"), p.with_positions(cartesian_to_direct(cart, p.lattice))
-        )
-
-
 def yamatsumi_cmd(argv) -> list:
     return [sys.executable, "-m", "yamatsumi", *argv]
 
@@ -786,19 +778,18 @@ def part_neb(work: Path, cmd: str, potcar_dir: Path, approved_hours: float = 0.0
     if "kill" not in state:
         if (
             subprocess.run(
-                yamatsumi_cmd(["--phase", "init", "--dry-run", *common]),
+                yamatsumi_cmd(["--phase", "init", "--perturb-images", str(PERTURB_ANG),
+                               "--seed", str(SEED), *common]),
                 cwd=REPO,
                 stdout=open(log_path, "a"),
                 stderr=subprocess.STDOUT,
             ).returncode
             != 0
         ):
-            raise SystemExit("neb: staging failed; see yamatsumi.log")
-        perturb_h(neb, PERTURB_ANG, SEED)
+            raise SystemExit("neb: phase init failed; see yamatsumi.log")
         log(
             f"neb: H atoms of the intermediate images perturbed by up to {PERTURB_ANG} Ang"
         )
-        run_vasp_for_images(get_image_dirs(neb, NUM_IMAGES), cmd)
         log(
             f"neb: part 1, to be killed inside a VASP call of iteration {KILL_AT_ITERATION + 1}"
         )
@@ -822,7 +813,8 @@ def part_neb(work: Path, cmd: str, potcar_dir: Path, approved_hours: float = 0.0
         if strays:
             raise SystemExit(f"neb: VASP still runs in {neb} after the kill: {strays}")
 
-    if not (neb / "yamatsumi_result.txt").exists():
+    result = read_result(neb)
+    if not (result and result["converged"]):
         log("neb: part 2, --resume")
         rc = subprocess.run(
             yamatsumi_cmd(
@@ -835,52 +827,31 @@ def part_neb(work: Path, cmd: str, potcar_dir: Path, approved_hours: float = 0.0
         log(f"neb: finished with exit code {rc}")
 
 
-def last_energy_profile(log_path: Path) -> list:
-    """Relative image energies (eV) of the last 'Energy profile' block in yamatsumi.log."""
-    lines = log_path.read_text(errors="replace").splitlines()
-    start = max(i for i, ln in enumerate(lines) if "Energy profile" in ln)
-    out = []
-    for ln in lines[start + 1:]:
-        m = re.search(r"\[(\d+)\]\s+([+-][\d.]+)", ln)
-        if not m:
-            break
-        out.append(float(m.group(2)))
-    return out
-
-
 def part_ts_phonon(work: Path, cmd: str) -> dict:
     """
-    Phonon check of the climbing image alone (ADR 0009 Amendment 4), for a
-    run whose climbing image converged while the other images did not.
-
-    Uses the climbing image's current POSCAR and the CI-NEB tangent built
-    from the current image geometries and the last logged energies; the NEB
-    image directories are left untouched (the phonon runs in ts_phonon/).
+    Phonon check of the current climbing image (ADR 0009 Amendment 4), for a
+    run whose climbing image converged while the other images did not:
+    yamatsumi --phase verify, which rebuilds the climbing image and its
+    tangent from the image files on disk.
     """
-    from yamatsumi.neb_forces import compute_neb_forces
-    from yamatsumi.phonon import verify_transition_state
-
     neb = work / "neb"
-    image_dirs = get_image_dirs(neb, NUM_IMAGES)
-    images = [read_poscar(str(d / "POSCAR")) for d in image_dirs]
-    rel = last_energy_profile(work / "yamatsumi.log")
-    if len(rel) != len(images):
-        raise SystemExit(f"ts-phonon: {len(rel)} logged energies for {len(images)} images")
-    ci = int(np.argmax(rel[1:-1])) + 1
-    zeros = [np.zeros((p.n_atoms, 3)) for p in images]
-    _, tangents = compute_neb_forces(images, zeros, rel, 5.0, ci)
-    target = work / "ts_phonon" / f"{ci:02d}"
-    target.mkdir(parents=True, exist_ok=True)
-    phonon = verify_transition_state(
-        images[ci], target, cmd, work / "CopyDir", tangent=tangents[ci - 1]
-    )
-    phonon_outcar = target / "phonon" / "OUTCAR"
-    text = phonon_outcar.read_text(errors="replace") if phonon_outcar.exists() else ""
+    rc = subprocess.run(
+        yamatsumi_cmd(["--phase", "verify", "--work-dir", str(neb), "--vasp-cmd", cmd,
+                       "--copy-dir", str(work / "CopyDir"), "--force-tol", str(FORCE_TOL),
+                       "--no-show"]),
+        cwd=REPO, stdout=open(work / "yamatsumi.log", "a"), stderr=subprocess.STDOUT,
+    ).returncode
+    result = read_result(neb) or {}
+    ts = result.get("ts_verification", {})
+    ci = result.get("ci_index")
+    images = [read_poscar(str(d / "POSCAR")) for d in get_image_dirs(neb, NUM_IMAGES)]
+    phonon_outcar = get_image_dirs(neb, NUM_IMAGES)[ci] / "phonon" / "OUTCAR" if ci else None
+    text = phonon_outcar.read_text(errors="replace") if phonon_outcar and phonon_outcar.exists() else ""
     # Forces on the free (H) atoms at the undisplaced reference geometry: the
     # first TOTAL-FORCE block of the IBRION=5 run.
     ref_force = None
     blocks = text.split("TOTAL-FORCE (eV/Angst)")
-    if len(blocks) > 1:
+    if len(blocks) > 1 and ci:
         rows = [ln.split() for ln in blocks[1].splitlines()[2:2 + images[ci].n_atoms]]
         f = np.array([[float(x) for x in r[3:6]] for r in rows])
         free = images[ci].selective_dynamics.all(axis=1)
@@ -888,29 +859,23 @@ def part_ts_phonon(work: Path, cmd: str) -> dict:
     prep = json.loads((work / "prep_report.json").read_text())
     slab2 = supercell(read_poscar(str(work / "prep" / "slab_1x1" / "CONTCAR")), 2)
     report = dict(
+        exit_code=rc,
         ci_image=ci,
-        barrier_eV=rel[ci],
+        path_converged=result.get("converged"),
+        barrier_eV=result.get("barriers", {}).get("forward_eV"),
         target_eV=SBH17_HIGH_EV + prep["selected"]["D"],
         reference_max_H_force=ref_force,
-        n_imaginary=phonon["n_imaginary"],
-        n_zero_modes=phonon["n_zero_modes"],
-        frequencies_meV=phonon["frequencies"],
-        eigenvector_tangent_alignment=phonon["eigenvector_tangent_alignment"],
-        phonon_failed=phonon["phonon_calculation_failed"],
-        ts_geometry=h_geometry(images[ci], slab2),
+        n_imaginary=ts.get("n_imaginary"),
+        n_zero_modes=ts.get("n_zero_modes"),
+        frequencies_meV=ts.get("frequencies"),
+        eigenvector_tangent_alignment=ts.get("eigenvector_tangent_alignment"),
+        ts_verdict=ts.get("verdict"),
+        phonon_failed=ts.get("phonon_calculation_failed"),
+        ts_geometry=h_geometry(images[ci], slab2) if ci else None,
     )
     (work / "ts_phonon_report.json").write_text(json.dumps(report, indent=2))
     log(f"ts-phonon: {report}")
     return report
-
-
-def _result_fields(text: str) -> dict:
-    fields = {}
-    for line in text.splitlines():
-        if ":" in line:
-            key, _, value = line.partition(":")
-            fields[key.strip()] = value.strip()
-    return fields
 
 
 def evaluate(work: Path) -> dict:
@@ -923,11 +888,11 @@ def evaluate(work: Path) -> dict:
     rows = list(csv.DictReader(open(neb / "convergence_history.csv")))
     iters = [int(r["iteration"]) for r in rows]
     max_f = [float(r["max_force_eV_per_Ang"]) for r in rows]
-    result_path = neb / "yamatsumi_result.txt"
-    res = _result_fields(result_path.read_text()) if result_path.exists() else {}
+    res = read_result(neb) or {}
+    ts = res.get("ts_verification", {})
     data.update(iterations=len(rows), final_max_force=max_f[-1] if max_f else None)
     crit["B1_converged"] = bool(
-        result_path.exists() and max_f and max_f[-1] < FORCE_TOL
+        res.get("converged") and max_f and max_f[-1] < FORCE_TOL
     )
 
     outcars = sorted(p for sub in RUN_OUTPUT_DIRS for p in (work / sub).rglob("OUTCAR"))
@@ -936,19 +901,17 @@ def evaluate(work: Path) -> dict:
     data["scf_problems"] = {k: v for k, v in problems.items() if v}
     crit["B2_all_scf_converged"] = not data["scf_problems"]
 
-    n_imag = int(res.get("Imaginary frequencies found", -1))
-    n_zero = next(
-        (int(v) for key, v in res.items() if key.startswith("Zero modes")), -1
-    )
-    data.update(n_imaginary=n_imag, n_zero_modes=n_zero)
+    checked = not ts.get("verification_skipped", True)
+    n_imag = ts.get("n_imaginary", -1) if checked else -1
+    n_zero = ts.get("n_zero_modes", -1) if checked else -1
+    data.update(n_imaginary=n_imag, n_zero_modes=n_zero, ts_verdict=ts.get("verdict"))
     crit["B3_one_imaginary_no_zero"] = n_imag == 1 and n_zero == 0
 
-    align = res.get("Eigenvector-tangent alignment")
-    data["eigenvector_tangent_alignment"] = float(align.split()[0]) if align else None
-    crit["B4_alignment"] = bool(align) and data["eigenvector_tangent_alignment"] >= 0.9
+    align = ts.get("eigenvector_tangent_alignment")
+    data["eigenvector_tangent_alignment"] = align
+    crit["B4_alignment"] = align is not None and align >= 0.9
 
-    fwd = res.get("Forward  activation barrier")
-    e_neb = float(fwd.split()[0]) if fwd else None
+    e_neb = res.get("barriers", {}).get("forward_eV")
     target = SBH17_HIGH_EV + prep["selected"]["D"]
     data.update(barrier_eV=e_neb, target_eV=target, D_eV=prep["selected"]["D"])
     crit["B5_barrier"] = e_neb is not None and abs(e_neb - target) <= BARRIER_TOL_EV
