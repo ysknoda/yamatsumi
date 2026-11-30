@@ -1,5 +1,6 @@
-"""Entry point for ``python -m yamatsumi``."""
+"""Allow ``python -m yamatsumi``."""
+import sys
+
 from .cli import main
 
-if __name__ == "__main__":
-    main()
+sys.exit(main())

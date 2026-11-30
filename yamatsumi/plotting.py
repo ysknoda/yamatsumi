@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Sequence, Tuple
+
+from .profile import hermite_curve
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +92,18 @@ def plot_energy_profile(
     output_path : Path,
     fmt         : str  = "png",
     no_show     : bool = False,
+    distance    : Optional[Sequence[float]] = None,
+    slopes      : Optional[Sequence[float]] = None,
+    converged   : bool = True,
 ) -> None:
-    """Plot and save the NEB energy profile."""
+    """
+    Plot and save the NEB energy profile.
+
+    With *distance* (cumulative path length, Ang) the x axis is the path
+    length; with *slopes* (dE/ds = -F.tau at every image) the curve is the
+    cubic Hermite spline through the images (ADR 0018). Without them the
+    x axis is the image fraction and the curve a natural spline, as before.
+    """
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -105,25 +117,42 @@ def plot_energy_profile(
 
     n     = len(image_dirs)
     e0    = energies[0]
-    x_raw = [i / (n - 1) for i in range(n)]
     y_raw = [e - e0 for e in energies]
+    if distance is not None and distance[-1] > 0.0:
+        x_raw = list(distance)
+        if slopes is not None:
+            x_fine, y_fine = hermite_curve(x_raw, y_raw, slopes)
+            curve_label = "CI-NEB path (Hermite spline, slope -F.tau)"
+        else:
+            x_fine, y_fine = spline_curve(x_raw, y_raw, n_points=300)
+            curve_label = "CI-NEB path (spline)"
+        x_label = "Reaction coordinate: path length  [Ang]"
+    else:
+        x_raw = [i / (n - 1) for i in range(n)]
+        x_fine, y_fine = spline_curve(x_raw, y_raw, n_points=300)
+        curve_label = "CI-NEB path (spline)"
+        x_label = "Reaction coordinate  (0 = initial,  1 = final)"
     x_ci  = x_raw[ci_index]
     y_ci  = y_raw[ci_index]
-
-    x_fine, y_fine = spline_curve(x_raw, y_raw, n_points=300)
+    span  = (x_raw[-1] - x_raw[0]) or 1.0
 
     fig, ax = plt.subplots(figsize=(8, 5))
     fig.patch.set_facecolor("#f8f9fa")
     ax.set_facecolor("#ffffff")
     ax.plot(x_raw,  y_raw,  color="#cccccc", linewidth=1.0, zorder=1)
     ax.plot(x_fine, y_fine, color="#2166ac", linewidth=2.2,
-            solid_capstyle="round", zorder=2, label="CI-NEB path (spline)")
+            solid_capstyle="round", zorder=2, label=curve_label)
     ax.scatter(x_raw, y_raw, s=60, color="#2166ac", zorder=4,
                edgecolors="white", linewidths=0.8, label="Image energy")
 
+    verdict = phonon.get("verdict") or (
+        "not_checked" if phonon.get("verification_skipped")
+        else "verified" if phonon.get("is_transition_state")
+        else "failed"
+    )
     ts_label = (
-        "Transition state (CI)"
-        if phonon.get("is_transition_state") else "Climbing image (CI)"
+        "Transition state (CI)" if verdict == "verified" and converged
+        else "Climbing image (CI)"
     )
     ax.scatter([x_ci], [y_ci], s=160, marker="*", color="#d6604d", zorder=5,
                edgecolors="#b2182b", linewidths=0.8, label=ts_label)
@@ -142,40 +171,46 @@ def plot_energy_profile(
     ax.annotate("", xy=(x_ci, e_ts_rel), xytext=(x_ci, 0.0),
                 arrowprops=dict(arrowstyle="<->", color="#d6604d",
                                 lw=1.4, linestyle="dashed"))
-    ax.text(x_ci + 0.015, e_ts_rel / 2, f"Ea = {barrier_fwd:.3f} eV",
+    ax.text(x_ci + 0.015 * span, e_ts_rel / 2, f"Ea = {barrier_fwd:.3f} eV",
             color="#d6604d", fontsize=8.5, va="center")
     ax.annotate("", xy=(x_ci, e_ts_rel), xytext=(x_ci, e_final_rel),
                 arrowprops=dict(arrowstyle="<->", color="#4dac26",
                                 lw=1.4, linestyle="dashed"))
-    ax.text(x_ci - 0.015, (e_ts_rel + e_final_rel) / 2,
+    ax.text(x_ci - 0.015 * span, (e_ts_rel + e_final_rel) / 2,
             f"Ea- = {barrier_rev:.3f} eV",
             color="#4dac26", fontsize=8.5, va="center", ha="right")
 
-    ts_ok    = phonon.get("is_transition_state", False)
     n_imag   = phonon.get("n_imaginary", "N/A")
-    if phonon.get("verification_skipped", False):
+    if verdict == "not_checked" or phonon.get("verification_skipped", False):
         ts_check = "TS not checked (phonon verification skipped)"
-    else:
+    elif verdict == "verified":
+        ts_check = "TS verified (1 imaginary freq.)"
+    elif verdict == "consistent_partial":
         ts_check = (
-            "TS verified (1 imaginary freq.)"
-            if ts_ok else f"TS not verified ({n_imag} imaginary freq.)"
+            f"TS consistent, partial Hessian ({phonon.get('displaced_atoms')} of "
+            f"{phonon.get('free_atoms')} atoms)"
         )
-    info_text = "\n".join([
+    else:
+        ts_check = f"TS not verified ({n_imag} imaginary freq.)"
+    lines = [
         f"CI image : {ci_index} ({image_dirs[ci_index].name})",
         f"Ea (fwd) : {barrier_fwd:.4f} eV",
         f"Ea (rev) : {barrier_rev:.4f} eV",
         ts_check,
-    ])
+    ]
+    if not converged:
+        lines.insert(0, "PATH NOT CONVERGED")
+    info_text = "\n".join(lines)
     ax.text(0.02, 0.97, info_text, transform=ax.transAxes,
             fontsize=8.5, va="top", ha="left", family="monospace",
             bbox=dict(boxstyle="round,pad=0.4", facecolor="#eef4fb",
                       edgecolor="#aac4de", alpha=0.9))
 
     ax.axhline(0.0, color="#aaaaaa", linewidth=0.8, linestyle="--", zorder=0)
-    ax.set_xlabel("Reaction coordinate  (0 = initial,  1 = final)", fontsize=11)
+    ax.set_xlabel(x_label, fontsize=11)
     ax.set_ylabel("Relative energy,  dE  [eV]", fontsize=11)
     ax.set_title("CI-NEB Energy Profile", fontsize=13, fontweight="bold", pad=10)
-    ax.set_xlim(-0.04, 1.04)
+    ax.set_xlim(x_raw[0] - 0.04 * span, x_raw[-1] + 0.04 * span)
     ax.margins(y=0.15)
     ax.legend(fontsize=9, loc="upper right", framealpha=0.85)
     ax.grid(True, linestyle=":", linewidth=0.5, color="#dddddd", zorder=0)

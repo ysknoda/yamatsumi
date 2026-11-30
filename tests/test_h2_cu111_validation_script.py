@@ -151,18 +151,17 @@ def test_dipole_jump_lies_between_the_far_h2_and_the_slab_image(script):
     assert jump - z[:2].mean() > 3.0 and top < z[:2].mean()
 
 
-def test_perturbation_moves_only_the_h_atoms(script, tmp_path):
+def test_perturbation_moves_only_the_h_atoms(script):
+    """yamatsumi --perturb-images on the stage-(b) geometry: Cu is fixed, H moves."""
+    from yamatsumi.interpolate import perturb_images
+
     slab2 = script.supercell(script.slab_1x1(A), 2)
     base = script.h2_over_bridge(slab2, 2.0, 0.9)
-    for i in range(script.NUM_IMAGES + 2):
-        (tmp_path / f"{i:02d}").mkdir()
-        write_poscar(str(tmp_path / f"{i:02d}" / "POSCAR"), base)
-    script.perturb_h(tmp_path, 0.05, 1)
-    for i in range(1, script.NUM_IMAGES + 1):
-        p = read_poscar(str(tmp_path / f"{i:02d}" / "POSCAR"))
-        d = direct_to_cartesian(
-            mic_displacement(base.positions, p.positions), p.lattice
-        )
+    chain = [base.copy() for _ in range(script.NUM_IMAGES + 2)]
+    out = perturb_images(chain, script.PERTURB_ANG, script.SEED)
+    for p in out[1:-1]:
+        d = direct_to_cartesian(mic_displacement(base.positions, p.positions), p.lattice)
         n = np.linalg.norm(d, axis=1)
-        assert np.allclose(n[2:], 0.0, atol=1e-7)
-        assert n[:2].max() == pytest.approx(0.05, abs=1e-6) and n[:2].min() > 0
+        assert np.allclose(n[2:], 0.0, atol=1e-12)
+        assert n[:2].max() == pytest.approx(0.05, abs=1e-9) and n[:2].min() > 0
+    assert not hasattr(script, "perturb_h")

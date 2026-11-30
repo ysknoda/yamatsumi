@@ -4,9 +4,10 @@ from __future__ import annotations
 import logging
 import shutil
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 from .errors import NEBError
+from .incar import get_tag
 
 logger = logging.getLogger(__name__)
 
@@ -58,31 +59,11 @@ def prepare_image_directory(image_dir: Path, copy_dir: Path) -> None:
             logger.debug(f"  Copied {src.name} -> {image_dir.name}/")
 
 
-def _parse_incar_tag(lines: List[str], tag: str) -> Optional[str]:
-    """Return the value string of the last assignment to *tag* (case
-    insensitive, "!"/"#" inline comments stripped), or None if absent.
-
-    VASP accepts several ';'-separated assignments on one line
-    ("IBRION = 2; NSW = 100"), so each line is split on ';' first; reading
-    only the first '=' of a line used to hide the later tags entirely."""
-    value = None
-    for raw in lines:
-        stripped = raw.split("!")[0].split("#")[0]
-        for fragment in stripped.split(";"):
-            fragment = fragment.strip()
-            if not fragment or "=" not in fragment:
-                continue
-            key, _, val = fragment.partition("=")
-            if key.strip().upper() == tag:
-                value = val.strip()
-    return value
-
-
 def _parse_int_tag(incar_path: Path, lines: List[str], tag: str, default: int) -> int:
     """Integer value of *tag*, *default* if absent. An unreadable value raises
     NEBError: this is a safety check, so it must fail closed rather than fall
     back to the harmless-looking default."""
-    raw = _parse_incar_tag(lines, tag)
+    raw = get_tag(lines, tag)
     if raw is None:
         return default
     try:

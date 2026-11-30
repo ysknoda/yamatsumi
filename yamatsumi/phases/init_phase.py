@@ -12,12 +12,15 @@ from ..directories import (
     get_image_dirs,
     prepare_image_directory,
 )
+from ..incar import check_incar_tags_unique
 from ..interpolate import (
     check_endpoint_consistency,
     idpp_interpolate_images,
     interpolate_images,
+    perturb_images,
 )
 from ..poscar import Poscar, read_poscar, write_poscar
+from ..run_manifest import write_new_manifest
 from ..vasp_runner import run_vasp_for_images
 
 logger = logging.getLogger(__name__)
@@ -30,6 +33,7 @@ def phase_init(args) -> List[Poscar]:
     """
     copy_dir = Path(args.copy_dir).resolve()
     work_dir = Path(args.work_dir).resolve()
+    check_incar_tags_unique(copy_dir)  # not affected by --allow-vasp-relaxation (ADR 0013)
     check_vasp_relaxation_disabled(copy_dir, allow_override=args.allow_vasp_relaxation)
 
     comm = parallel.get_comm()
@@ -58,8 +62,12 @@ def phase_init(args) -> List[Poscar]:
         images = idpp_interpolate_images(init_poscar, final_poscar, args.num_images)
     else:
         images = interpolate_images(init_poscar, final_poscar, args.num_images)
+    images = perturb_images(images, args.perturb_images, args.seed)
     image_dirs = get_image_dirs(work_dir, args.num_images)
     n_total = len(image_dirs)
+    if root:
+        # A new run starts here: record how (docs/adr/0011).
+        write_new_manifest(work_dir, args, init_poscar.selective_dynamics)
 
     # Stage only the directories this rank will also run VASP for below.
     # run_vasp_for_images() partitions this same `image_dirs` list with the

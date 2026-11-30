@@ -30,7 +30,13 @@ venv/
 NEB_run/
 convergence_history*.csv
 yamatsumi_result.txt
+yamatsumi_result.json
+yamatsumi_run.json
+optimizer_state.json
+history.jsonl
+neb.dat
 TS_POSCAR
+CI_POSCAR
 energy_profile.*
 vasp_run.log
 
